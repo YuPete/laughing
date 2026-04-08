@@ -587,9 +587,8 @@ struct freezer_rq {
 	// for later, when we need to decide which CPU a task is assigned to / for stealing
 };
 
-struct heater_rq{
+struct heater_rq {
 	struct task_struct *run_q;
-	raw_spinlock_t run_q_lock;
 };
 
 /* CFS-related fields in a runqueue */

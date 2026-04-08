@@ -1,14 +1,45 @@
 #include "sched.h"
+#include <linux/mmu_context.h>
 
 LIST_HEAD(global_rq);
 DEFINE_RAW_SPINLOCK(global_rq_lock);
 
-#define  get_heater_nr_running_from_cpu(cpu) (cpu_rq(cpu)->heater.nr_running)
+
+/*
+ * Per-CPU kthreads are allowed to run on !active && online CPUs, see
+ * __set_cpus_allowed_ptr() and select_fallback_rq().
+ */
+static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
+{
+	/* When not in the task's cpumask, no point in looking further. */
+	if (!cpumask_test_cpu(cpu, p->cpus_ptr))
+		return false;
+
+	/* migrate_disabled() must be allowed to finish. */
+	if (is_migration_disabled(p))
+		return cpu_online(cpu);
+
+	/* Non kernel threads are not allowed during either online or offline. */
+	if (!(p->flags & PF_KTHREAD))
+		return cpu_active(cpu) && task_cpu_possible(cpu, p);
+
+	/* KTHREAD_IS_PER_CPU is always allowed. */
+	if (kthread_is_per_cpu(p))
+		return cpu_online(cpu);
+
+	/* Regular kernel threads don't get to stay during offline. */
+	if (cpu_dying(cpu))
+		return false;
+
+	/* But are allowed during online. */
+	return cpu_online(cpu);
+}
+
+
 
 void init_heater_rq(struct heater_rq *heater_rq)
 {
-	struct task_struct *run_q;
-	raw_spin_lock_init(&heater_rq->run_q_lock);
+	heater_rq->run_q = NULL;
 }
 
 static void update_curr_heater(struct rq *rq)
@@ -35,13 +66,11 @@ static void switched_to_heater(struct rq *rq, struct task_struct *p)
 
 static void switched_from_heater(struct rq *rq, struct task_struct *p)
 {
-	return;
 }
 
 static void
 prio_changed_heater(struct rq *rq, struct task_struct *p, int oldprio)
 {
-	return;
 }
 
 static void
@@ -54,15 +83,15 @@ enqueue_task_heater(struct rq *rq, struct task_struct *p, int flags)
 	if (heater_se->on_rq)
 		return;
 
-	raw_spin_lock(&heater->run_q_lock);
+	//case 1: per-cpu-runq is NULL
 	if (!heater->run_q) {
 		heater->run_q = p;
-		raw_spin_unlock(&heater->run_q_lock);
 		heater_se->on_rq = true;
+		add_nr_running(rq, 1);
 		return;
 	}
-	raw_spin_unlock(&heater->run_q_lock);
 
+	//case 2: overflow case
 	raw_spin_lock(&global_rq_lock);
 	list_add_tail(&heater_se->heater_list, &global_rq);
 	heater_se->on_rq = true;
@@ -80,10 +109,19 @@ dequeue_task_heater(struct rq *rq, struct task_struct *p, int flags)
 		return;
 
 	update_curr_heater(rq);
-	raw_spin_lock(&heater->run_q_lock);
-	heater->run_q = NULL;
+
+	//case 1: task is on per_cpu_rq
+	if (heater->run_q == p) {
+		heater->run_q = NULL;
+		sub_nr_running(rq, 1);
+	} else {
+	//case 2: task is on global_rq
+		raw_spin_lock(&global_rq_lock);
+		list_del_init(&heater_se->heater_list);
+		raw_spin_unlock(&global_rq_lock);
+	}
+
 	heater_se->on_rq = false;
-	raw_spin_unlock(&heater->run_q_lock);
 }
 
 #ifdef CONFIG_SMP
@@ -97,14 +135,14 @@ static int
 balance_heater(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 {
 
-	return smp_processor_id();
+	return 0;
 }
 
 #endif
 
 static void set_next_task_heater(struct rq *rq, struct task_struct *next, bool first)
 {
-
+	next->se.exec_start = rq_clock_task(rq);
 }
 
 static struct task_struct *pick_task_heater(struct rq *rq)
@@ -112,31 +150,39 @@ static struct task_struct *pick_task_heater(struct rq *rq)
 	struct heater_rq *heater = &rq->heater;
 	struct sched_heater_entity *heater_se;
 	struct task_struct *next;
-	int cpu;
+	int curr_cpu = smp_processor_id();
 
+	//case 1: smth is one the per-cpu-runq
 	if (heater->run_q)
 		return heater->run_q;
 
 	raw_spin_lock(&global_rq_lock);
 
-	if (list_empty(&global_rq))
+	//case 2: the global runqueue is empty
+	if (list_empty(&global_rq)) {
 		raw_spin_unlock(&global_rq_lock);
 		return NULL;
+	}
+	//scan global rq and if a suitable task is found go to success
+	list_for_each_entry(heater_se,&global_rq,heater_list){
+		next = container_of(heater_se, struct task_struct, heater);
+		if (is_cpu_allowed(next,curr_cpu)) {
+			goto success;
+	}
+	}
+	//case 3 no suitable task is found
+	raw_spin_unlock(&global_rq_lock);
+	return NULL;
+	
 
-	heater_se = list_first_entry(&global_rq,
-				      struct sched_heater_entity,
-				      heater_list);
-
-	next = container_of(heater_se, struct task_struct, heater);
-
-	//TODO: add check for if next cannot be run on this cpu
-
+success:
+	//case 4: we run the chosen task on this cpu
 	list_del_init(&heater_se->heater_list);
 	heater->run_q = next;
+	add_nr_running(rq, 1);
 
-	cpu = smp_processor_id();
-	if (task_cpu(next) != cpu)
-		set_task_cpu(next, cpu);
+	if (task_cpu(next) != curr_cpu)
+		set_task_cpu(next, curr_cpu);
 
 	raw_spin_unlock(&global_rq_lock);
 	return next;
@@ -146,7 +192,7 @@ struct task_struct *pick_next_task_heater(struct rq *rq)
 {
 	struct task_struct *next = pick_task_heater(rq);
 
-	pr_info("pick_next_task\n");
+	pr_info("pick_next_task_heater\n");
 
 	if (!next)
 		return NULL;
@@ -159,12 +205,11 @@ struct task_struct *pick_next_task_heater(struct rq *rq)
  */
 static void wakeup_preempt_heater(struct rq *rq, struct task_struct *p, int flags)
 {
-	return;
 }
 
 static void put_prev_task_heater(struct rq *rq, struct task_struct *prev)
 {
-	update_curr_freezer(rq);
+	update_curr_heater(rq);
 }
 
 /*

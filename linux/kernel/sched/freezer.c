@@ -33,24 +33,15 @@ static void task_tick_freezer(struct rq *rq, struct task_struct *curr, int queue
 {
 	struct sched_freezer_entity *fz_se = &curr->freezer;
 
-	update_curr_freezer(rq);          // update runtime
-	//no need for avg load time -> 1 cpu
+	update_curr_freezer(rq);
 
-	//watchdof is like rt specific
-
-	//decrement time and check
 	if (--fz_se->time_slice)
 		return;
 
-	//reset time slice
 	fz_se->time_slice = sched_freezer_timeslice;
 
-	//gotta update queue otherwise flags won't be set
-	//and will just return to og task
 	if (fz_se->freezer_list.prev != fz_se->freezer_list.next) {
-		// rotate task to back of queue
 		requeue_task_freezer(rq, curr);
-		// set the flag
 		resched_curr(rq);
 		return;
 	}
@@ -91,7 +82,7 @@ dequeue_task_freezer(struct rq *rq, struct task_struct *p, int flags)
 {
 	struct sched_freezer_entity *freezer_se = &(p->freezer);
 
-	pr_info("dequeue\n");
+	//pr_info("dequeue\n");
 	if (!freezer_se->on_rq)
 		return;
 
@@ -106,7 +97,7 @@ dequeue_task_freezer(struct rq *rq, struct task_struct *p, int flags)
 static int
 select_task_rq_freezer(struct task_struct *p, int cpu, int flags)
 {
-	pr_info("select_task_rq_freezer\n");
+	//pr_info("select_task_rq_freezer\n");
 	int cpu_candidate;
 	unsigned long cur_min, tmp;
 
@@ -132,7 +123,7 @@ out:
 static int
 balance_freezer(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 {
-	pr_info("balance_freezer");
+	//pr_info("balance_freezer");
 	return 0;
 }
 
@@ -167,7 +158,7 @@ struct task_struct *pick_next_task_freezer(struct rq *rq)
 {
 	struct task_struct *next = pick_task_freezer(rq);
 
-	pr_info("pick_next_task\n");
+	//pr_info("pick_next_task\n");
 
 	if (!next)
 		return NULL;
