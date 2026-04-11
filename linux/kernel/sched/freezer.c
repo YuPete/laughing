@@ -1,9 +1,36 @@
 #include "sched.h"
+#include <linux/mmu_context.h>
 
 #define  FREEZER_TIMESLICE ((100 * HZ)/1000)
-#define  get_freezer_nr_running_from_cpu(cpu) (cpu_rq(cpu)->freezer.nr_running)
+#define  get_freezer_nr_running(cpu) (cpu_rq(cpu)->freezer.nr_running)
 
 int sched_freezer_timeslice = FREEZER_TIMESLICE;
+
+static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
+{
+	/* When not in the task's cpumask, no point in looking further. */
+	if (!cpumask_test_cpu(cpu, p->cpus_ptr))
+		return false;
+
+	/* migrate_disabled() must be allowed to finish. */
+	if (is_migration_disabled(p))
+		return cpu_online(cpu);
+
+	/* Non kernel threads are not allowed during either online or offline. */
+	if (!(p->flags & PF_KTHREAD))
+		return cpu_active(cpu) && task_cpu_possible(cpu, p);
+
+	/* KTHREAD_IS_PER_CPU is always allowed. */
+	if (kthread_is_per_cpu(p))
+		return cpu_online(cpu);
+
+	/* Regular kernel threads don't get to stay during offline. */
+	if (cpu_dying(cpu))
+		return false;
+
+	/* But are allowed during online. */
+	return cpu_online(cpu);
+}
 
 void init_freezer_rq(struct freezer_rq *freezer_rq)
 {
@@ -66,7 +93,9 @@ enqueue_task_freezer(struct rq *rq, struct task_struct *p, int flags)
 {
 	struct sched_freezer_entity *freezer_se = &(p->freezer);
 
-	pr_info("enqueue\n");
+	if (strcmp(p->comm, "fib") == 0)
+		pr_info("enqueue\n");
+
 	if (freezer_se->on_rq)
 		return;
 
@@ -80,6 +109,9 @@ enqueue_task_freezer(struct rq *rq, struct task_struct *p, int flags)
 static void
 dequeue_task_freezer(struct rq *rq, struct task_struct *p, int flags)
 {
+	if (strcmp(p->comm, "fib") == 0)
+		pr_info("dequeue\n");
+
 	struct sched_freezer_entity *freezer_se = &(p->freezer);
 
 	//pr_info("dequeue\n");
@@ -104,27 +136,100 @@ select_task_rq_freezer(struct task_struct *p, int cpu, int flags)
 	//besides wakeups and fork, return task_cpu
 	if (!(flags & (WF_TTWU | WF_FORK)))
 		goto out;
-	cur_min = READ_ONCE(get_freezer_nr_running_from_cpu(cpu));
+	cur_min = READ_ONCE(get_freezer_nr_running(cpu));
 
 	for_each_cpu(cpu_candidate, p->cpus_ptr) {
-		pr_info("cycling through cpus\n");
-		tmp = READ_ONCE(get_freezer_nr_running_from_cpu(cpu_candidate));
-		pr_info("cpu %d has %lu freezer tasks\n", cpu_candidate, tmp);
+		//pr_info("cycling through cpus\n");
+		tmp = READ_ONCE(get_freezer_nr_running(cpu_candidate));
+		//pr_info("cpu %d has %lu freezer tasks\n", cpu_candidate, tmp);
 		if (tmp < cur_min) {
 			cpu = cpu_candidate;
 			cur_min = tmp;
 		}
 	}
-	pr_info("%d cpu chosen!\n", cpu);
+	//pr_info("%d cpu chosen!\n", cpu);
 out:
 	return cpu;
 }
 
-static int
+static bool is_task_allowed(struct task_struct *candidate, int new_cpu,int old_cpu) {
+	if (kthread_is_per_cpu(candidate))
+		return false;
+	if (!is_cpu_allowed(candidate, new_cpu))
+		return false;
+	if (task_on_cpu(cpu_rq(old_cpu), candidate))
+		return false;
+	return true;
+
+}
+
+//we should be holding the current rq's spin lock
+int
 balance_freezer(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 {
+	if (strcmp(prev->comm, "fib") == 0)
+		pr_info("balance\n");
+
+	//1. find cpu to steal freezer tasks from
 	//pr_info("balance_freezer");
+	if (rq->freezer.nr_running != 0)
+		return 0;
+
+	int cur_cpu = smp_processor_id();
+
+	int candidate_cpu; // for loop
+	int cur_max_cpu = -1; // current most busy cpu
+	int cur_max_ftasks = 1;
+
+	for_each_online_cpu(candidate_cpu) {
+		if (candidate_cpu == cur_cpu)
+			continue;
+		double_lock_balance(cpu_rq(cur_cpu), cpu_rq(candidate_cpu));
+
+		if (get_freezer_nr_running(candidate_cpu) > cur_max_ftasks) {
+			cur_max_cpu = candidate_cpu;
+			cur_max_ftasks = get_freezer_nr_running(candidate_cpu);
+		}
+
+		double_unlock_balance(cpu_rq(cur_cpu), cpu_rq(candidate_cpu));
+
+	}
+
+	if (cur_max_cpu == -1)
+		return 0;
+
+	//2. move said task that we found to cur_cpu
+	rq_unpin_lock(rq, rf);
+	double_lock_balance(cpu_rq(cur_cpu), cpu_rq(cur_max_cpu));
+	
+	struct freezer_rq *candidate_freezer_rq =  &cpu_rq(cur_max_cpu)->freezer;
+	struct sched_freezer_entity *freezer_se;
+	struct task_struct *next;
+
+	if (get_freezer_nr_running(cur_cpu) != 0 || get_freezer_nr_running(cur_max_cpu) < 2)
+		goto fail;
+
+	list_for_each_entry(freezer_se, &candidate_freezer_rq->freezer_list, freezer_list){
+		next = container_of(freezer_se, struct task_struct, freezer);
+		if (is_task_allowed(next,cur_max_cpu,cur_cpu)) // custom check
+			goto success;
+
+	}
+
+fail:
+	double_unlock_balance(cpu_rq(cur_cpu), cpu_rq(cur_max_cpu));
+	rq_repin_lock(rq, rf);
 	return 0;
+
+success:
+	//3.move cpu logic, todo
+        dequeue_task_freezer(cpu_rq(cur_max_cpu), next, 0);
+        set_task_cpu(next, cur_cpu);
+        enqueue_task_freezer(rq, next, 0);
+	double_unlock_balance(cpu_rq(cur_cpu), cpu_rq(cur_max_cpu));
+	rq_repin_lock(rq, rf);
+        return 1;
+
 }
 
 #endif
@@ -140,7 +245,7 @@ static struct task_struct *pick_task_freezer(struct rq *rq)
 	struct sched_freezer_entity *freezer_se;
 	struct task_struct *next;
 
-	pr_info("select_pick_task_freezer\n");
+	//pr_info("select_pick_task_freezer\n");
 
 	if (list_empty(&freezer->freezer_list))
 		return NULL;
@@ -178,6 +283,12 @@ static void put_prev_task_freezer(struct rq *rq, struct task_struct *prev)
 	update_curr_freezer(rq);
 }
 
+static void yield_task_freezer(struct rq *rq)
+{
+	requeue_task_freezer(rq, rq->curr);
+}
+
+
 /*
  * Simple, special scheduling class for the per-CPU freezer tasks:
  */
@@ -186,6 +297,7 @@ DEFINE_SCHED_CLASS(freezer) = {
 
 	.enqueue_task		= enqueue_task_freezer,
 	.dequeue_task		= dequeue_task_freezer,
+	.yield_task		= yield_task_freezer,
 
 	.wakeup_preempt		= wakeup_preempt_freezer,
 	.pick_task		= pick_task_freezer,

@@ -61,7 +61,6 @@ static void task_tick_heater(struct rq *rq, struct task_struct *curr, int queued
 
 static void switched_to_heater(struct rq *rq, struct task_struct *p)
 {
-	return;
 }
 
 static void switched_from_heater(struct rq *rq, struct task_struct *p)
@@ -79,7 +78,7 @@ enqueue_task_heater(struct rq *rq, struct task_struct *p, int flags)
 	struct sched_heater_entity *heater_se = &(p->heater);
 	struct heater_rq *heater = &rq->heater;
 
-	pr_info("enqueue heater\n");
+	//pr_info("enqueue heater\n");
 	if (heater_se->on_rq)
 		return;
 
@@ -104,7 +103,7 @@ dequeue_task_heater(struct rq *rq, struct task_struct *p, int flags)
 	struct sched_heater_entity *heater_se = &(p->heater);
 	struct heater_rq *heater = &rq->heater;
 
-	pr_info("dequeue heater\n");
+	//pr_info("dequeue heater\n");
 	if (!heater_se->on_rq)
 		return;
 
@@ -164,16 +163,15 @@ static struct task_struct *pick_task_heater(struct rq *rq)
 		return NULL;
 	}
 	//scan global rq and if a suitable task is found go to success
-	list_for_each_entry(heater_se,&global_rq,heater_list){
+	list_for_each_entry(heater_se, &global_rq, heater_list) {
 		next = container_of(heater_se, struct task_struct, heater);
-		if (is_cpu_allowed(next,curr_cpu)) {
+		if (is_cpu_allowed(next, curr_cpu))
 			goto success;
-	}
 	}
 	//case 3 no suitable task is found
 	raw_spin_unlock(&global_rq_lock);
 	return NULL;
-	
+
 
 success:
 	//case 4: we run the chosen task on this cpu
@@ -192,7 +190,7 @@ struct task_struct *pick_next_task_heater(struct rq *rq)
 {
 	struct task_struct *next = pick_task_heater(rq);
 
-	pr_info("pick_next_task_heater\n");
+	//pr_info("pick_next_task_heater\n");
 
 	if (!next)
 		return NULL;
