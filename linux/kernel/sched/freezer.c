@@ -184,11 +184,14 @@ balance_freezer(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 	for_each_online_cpu(candidate_cpu) {
 		if (candidate_cpu == cur_cpu)
 			continue;
+		double_lock_balance(cpu_rq(cur_cpu), cpu_rq(candidate_cpu));
 
 		if (get_freezer_nr_running(candidate_cpu) > cur_max_ftasks) {
 			cur_max_cpu = candidate_cpu;
 			cur_max_ftasks = get_freezer_nr_running(candidate_cpu);
 		}
+
+		double_unlock_balance(cpu_rq(cur_cpu), cpu_rq(candidate_cpu));
 
 	}
 
